@@ -82,7 +82,7 @@ button.danger{background:var(--err);border-color:var(--err);color:#fff}
 .note.err{color:var(--err)}
 .note.copied{color:var(--ok)}
 button.danger-outline{border-color:var(--err);color:var(--err)}
-tr.deleted td{opacity:.55}
+tr.deleted{display:none}
 th.sel,td.sel{width:34px;padding-right:0}
 td.sel input{width:16px;height:16px}
 .after{margin-top:12px;padding:12px 14px;border-radius:10px;background:var(--row-skip);font-size:14px;line-height:1.8}
@@ -139,8 +139,9 @@ const READ_LIMIT = 3000;          // 1ファイルあたりの読み取り回数
 const FILE_TIMEOUT = 20000;       // 1ファイルの解析タイムアウト(ms)
 const MAX_FILES = 20000;          // 1回で扱うファイル数の上限
 const MAX_DEPTH = 4;              // サブフォルダをたどる深さ
-const COPY_PARALLEL = 4;          // コピーを同時に進める数
+const COPY_PARALLEL = 2;          // コピーを同時に進める数（外付けHDは同時書き込みが多いと遅くなるため2）
 const VERIFY_PARALLEL = 3;        // 照合を同時に進める数
+const DELETE_PARALLEL = 8;        // コピー時に照合済みのファイルを同時に削除する数
 const HEAD_SIZE = 256 * 1024;
 
 /* ---------------- 状態 ---------------- */
@@ -1058,24 +1059,59 @@ async function runDelete(){
   setBusy(true);
   el.after.hidden = true;
   setMsg('削除の準備をしています…');
+  // コピー直後に照合済みで、その後どちらのファイルも変わっていないものは照合を省く
+  const fast = [], slow = [];
+  for (const it of list){
+    let pre = false;
+    if (verified(it) && it.checked){
+      try {
+        const [src, dst] = await Promise.all([it.handle.getFile(), it.copyDir.getFileHandle(it.copyName).then(h => h.getFile())]);
+        const c = it.checked;
+        pre = src.size === c.srcSize && src.lastModified === c.srcTime && dst.size === c.dstSize && dst.lastModified === c.dstTime;
+      } catch(e){}
+    }
+    (pre ? fast : slow).push(it);
+  }
   let total = 0;
-  for (const it of list){ if (!verified(it)) continue; try { total += (await it.handle.getFile()).size; } catch(e){} }
-  el.progress.max = Math.max(1, total); el.progress.value = 0;
+  for (const it of slow){ if (!verified(it)) continue; try { total += (await it.handle.getFile()).size; } catch(e){} }
+  el.progress.max = Math.max(1, total + fast.length); el.progress.value = 0;
   let doneBytes = 0, doneFiles = 0, deleted = 0, mismatch = 0, failed = 0;
   const t0 = Date.now();
-  const tick = () => {
-    const sec = (Date.now() - t0) / 1000;
+  let lastTick = 0;
+  const tick = force => {
+    const now = Date.now();
+    if (!force && now - lastTick < 150) return;   // 画面の更新は間引く
+    lastTick = now;
+    const sec = (now - t0) / 1000;
     const rate = total && sec > 1 ? `　照合 ${fmtSize(doneBytes / sec)}/秒` : '';
+    el.progress.value = doneBytes + Math.min(doneFiles, fast.length);
     setMsg(`削除しています… ${doneFiles} / ${list.length}` + (total ? `（照合 ${fmtSize(doneBytes)} / ${fmtSize(total)}）${rate}` : ''));
   };
-  // 照合しながら削除。複数を同時に進めて速くする
-  await runPool(list, VERIFY_PARALLEL, async it => {
+  const remove = async it => {
+    try {
+      await it.dir.handle.removeEntry(it.name);
+      if (it.dir.names.includes('._' + it.name)){ try { await it.dir.handle.removeEntry('._' + it.name); } catch(_){} }   // Macが作る付属ファイル
+      const k = it.dir.names.indexOf(it.name); if (k >= 0) it.dir.names.splice(k, 1);
+      it.deleted = true; it.sel = false; deleted++;
+      if (!it.copyPath) it.copyPath = '';
+    } catch (e){
+      failed++;
+      it.delError = '削除できませんでした（' + ((e && e.name) || 'エラー') + '）' + (e && e.name === 'NoModificationAllowedError' ? '：カメラで保護されている可能性があります' : '');
+    }
+    doneFiles++;
+    renderRow(it);
+    tick();
+  };
+  // 照合済みのものは同時にたくさん削除する
+  await runPool(fast, DELETE_PARALLEL, async it => { it.delError = ''; await remove(it); });
+  // それ以外は照合しながら削除
+  await runPool(slow, VERIFY_PARALLEL, async it => {
     it.delError = '';
     if (verified(it)){
       try {
         const src = await it.handle.getFile();
         const dst = await (await it.copyDir.getFileHandle(it.copyName)).getFile();
-        const ok = await sameContent(src, dst, n => { doneBytes += n; el.progress.value = doneBytes; tick(); });
+        const ok = await sameContent(src, dst, n => { doneBytes += n; tick(); });
         if (!ok){ mismatch++; it.copyOk = false; it.copyNote = ''; it.delError = 'コピー先と中身が一致しないため削除しませんでした'; doneFiles++; renderRow(it); return; }
       } catch (e){
         if (!(e && e.name === 'AbortError')){
@@ -1088,20 +1124,9 @@ async function runDelete(){
       }
     }
     if (state.cancel){ doneFiles++; return; }
-    try {
-      await it.dir.handle.removeEntry(it.name);
-      try { await it.dir.handle.removeEntry('._' + it.name); } catch(_){}   // Macが作る付属ファイル
-      const k = it.dir.names.indexOf(it.name); if (k >= 0) it.dir.names.splice(k, 1);
-      it.deleted = true; it.sel = false; deleted++;
-      if (!it.copyPath) it.copyPath = '';
-    } catch (e){
-      failed++;
-      it.delError = '削除できませんでした（' + ((e && e.name) || 'エラー') + '）' + (e && e.name === 'NoModificationAllowedError' ? '：カメラで保護されている可能性があります' : '');
-    }
-    doneFiles++;
-    renderRow(it);
-    tick();
+    await remove(it);
   });
+  tick(true);
   const cancelled = state.cancel;
   // Macが作る管理ファイル（.DS_Store や ._ で始まるファイル）を片付ける
   for (const d of state.dirs){
@@ -1126,6 +1151,7 @@ async function runDelete(){
   ].filter(Boolean);
   for (const l of lines){ const d = document.createElement('div'); d.textContent = l; el.after.appendChild(d); }
   el.after.hidden = deleted === 0;
+  if (state.items.length && state.items.every(i => i.deleted)) resetTable('ファイルはすべて削除しました');
 }
 
 async function copyOne(it, dir, src){
@@ -1135,7 +1161,7 @@ async function copyOne(it, dir, src){
   catch (e){ if (!e || e.name !== 'NotFoundError') throw e; }
   if (existing){
     if (existing.size !== src.size) return 'conflict';   // 上書きはしない
-    it.copyDir = dir; it.copyName = name;
+    it.copyDir = dir; it.copyName = name; it.checked = null;   // 中身は削除時に照合する
     return 'exists';
   }
   const fh = await dir.getFileHandle(name, { create: true });
@@ -1146,7 +1172,10 @@ async function copyOne(it, dir, src){
     await w.close(); w = null;
     const out = await fh.getFile();
     if (out.size !== src.size) throw new Error('サイズが一致しません');
+    // 書いた直後に照合する（データがまだメモリに残っているので速い）。削除時の照合を省ける
+    if (!(await sameContent(src, out, () => {}))) throw new Error('コピー後の照合で一致しません');
     it.copyDir = dir; it.copyName = name;
+    it.checked = { srcSize: src.size, srcTime: src.lastModified, dstSize: out.size, dstTime: out.lastModified };
     return 'copied';
   } catch (e){
     if (w){ try { await w.abort(); } catch(_){} }
