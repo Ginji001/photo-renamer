@@ -139,8 +139,9 @@ const READ_LIMIT = 3000;          // 1ファイルあたりの読み取り回数
 const FILE_TIMEOUT = 20000;       // 1ファイルの解析タイムアウト(ms)
 const MAX_FILES = 20000;          // 1回で扱うファイル数の上限
 const MAX_DEPTH = 4;              // サブフォルダをたどる深さ
-const COPY_PARALLEL = 2;          // コピーを同時に進める数（外付けHDは同時書き込みが多いと遅くなるため2）
-const VERIFY_PARALLEL = 3;        // 照合を同時に進める数
+const COPY_PARALLEL = 1;          // コピーは1件ずつ（SD・HDは同時に読み書きするとヘッドの往復で遅くなる）
+const COPY_CHUNK = 16 * 1024 * 1024; // コピー時に一度に読み書きする量。次の塊を読みながら書く
+const VERIFY_PARALLEL = 1;        // 照合も1件ずつ（理由はコピーと同じ）
 const DELETE_PARALLEL = 8;        // コピー時に照合済みのファイルを同時に削除する数
 const HEAD_SIZE = 256 * 1024;
 
@@ -1154,7 +1155,34 @@ async function runDelete(){
   if (state.items.length && state.items.every(i => i.deleted)) resetTable('ファイルはすべて削除しました');
 }
 
-async function copyOne(it, dir, src){
+// 塊ごとのチェックサム（32ビット×2本）。コピー元を2回読まずに照合するために使う
+function sumChunk(buf, h){
+  const n32 = buf.byteLength >> 2;
+  const a = new Uint32Array(buf, 0, n32);
+  let h1 = h[0], h2 = h[1];
+  for (let i = 0; i < n32; i++){
+    const v = a[i];
+    h1 = Math.imul(h1 ^ v, 0x5bd1e995); h1 ^= h1 >>> 15;
+    h2 = (Math.imul(h2, 0x01000193) + v) | 0;
+  }
+  const b = new Uint8Array(buf);
+  for (let i = n32 << 2; i < b.length; i++){ h1 = Math.imul(h1 ^ b[i], 0x5bd1e995); h1 ^= h1 >>> 15; h2 = (Math.imul(h2, 0x01000193) + b[i]) | 0; }
+  h[0] = h1; h[1] = h2;
+}
+// ファイルを塊で順に読み、次の塊を先読みしながら each(buf) を呼ぶ
+async function readChunks(file, each){
+  const read = off => file.slice(off, Math.min(file.size, off + COPY_CHUNK)).arrayBuffer();
+  let next = file.size ? read(0) : null;
+  try {
+    for (let off = 0; off < file.size; off += COPY_CHUNK){
+      const buf = await next;
+      next = off + COPY_CHUNK < file.size ? read(off + COPY_CHUNK) : null;
+      await each(buf);
+    }
+  } catch (e){ if (next) next.catch(() => {}); throw e; }
+}
+
+async function copyOne(it, dir, src, onBytes){
   const name = it.newName;
   let existing = null;
   try { existing = await (await dir.getFileHandle(name)).getFile(); }
@@ -1167,13 +1195,17 @@ async function copyOne(it, dir, src){
   const fh = await dir.getFileHandle(name, { create: true });
   let w = null;
   try {
+    // SDから読む・HDに書くを重ねて進める（コピー元は1回しか読まない）
+    const hs = [0x811c9dc5, 0x2545f491];
     w = await fh.createWritable();
-    await w.write(src);
+    await readChunks(src, async buf => { sumChunk(buf, hs); await w.write(buf); onBytes('copy', buf.byteLength); });
     await w.close(); w = null;
     const out = await fh.getFile();
     if (out.size !== src.size) throw new Error('サイズが一致しません');
-    // 書いた直後に照合する（データがまだメモリに残っているので速い）。削除時の照合を省ける
-    if (!(await sameContent(src, out, () => {}))) throw new Error('コピー後の照合で一致しません');
+    // 書いたファイルを読み直してチェックサムを照合する。削除時の照合を省ける
+    const hd = [0x811c9dc5, 0x2545f491];
+    await readChunks(out, async buf => { sumChunk(buf, hd); onBytes('verify', buf.byteLength); });
+    if (hs[0] !== hd[0] || hs[1] !== hd[1]) throw new Error('コピー後の照合で一致しません');
     it.copyDir = dir; it.copyName = name;
     it.checked = { srcSize: src.size, srcTime: src.lastModified, dstSize: out.size, dstTime: out.lastModified };
     return 'copied';
@@ -1209,21 +1241,29 @@ async function runCopy(){
     }
   }
   const dirOf = it => dirs.get(byDate && it.eff ? `${it.eff.d.y}-${pad(it.eff.d.mo)}-${pad(it.eff.d.d)}` : '') || dest;
-  el.progress.max = Math.max(1, totalBytes); el.progress.value = 0;
-  let doneBytes = 0, doneFiles = 0, copied = 0, exists = 0, conflict = 0, failed = 0, stopped = '';
+  // 進み具合はコピーと照合の両方で数える（バーの長さは合計×2）
+  el.progress.max = Math.max(1, totalBytes * 2); el.progress.value = 0;
+  let doneBytes = 0, workBytes = 0, doneFiles = 0, copied = 0, exists = 0, conflict = 0, failed = 0, stopped = '';
   const t0 = Date.now();
-  const tick = () => {
-    const sec = (Date.now() - t0) / 1000;
+  let lastTick = 0;
+  const tick = (force) => {
+    const now = Date.now();
+    if (!force && now - lastTick < 250) return;
+    lastTick = now;
+    el.progress.value = workBytes;
+    const sec = (now - t0) / 1000;
     const rate = sec > 1 ? `　${fmtSize(doneBytes / sec)}/秒` : '';
     setMsg(`コピー中… ${doneFiles} / ${list.length}（${fmtSize(doneBytes)} / ${fmtSize(totalBytes)}）${rate}`);
   };
-  // 複数を同時にコピーすると速くなる
+  // 1件ずつ順番にコピーする（同時に進めるとSD・HDの読み書きが入り乱れて遅くなる）
   await runPool(list, COPY_PARALLEL, async it => {
     if (stopped) return;
     const src = srcs.get(it);
+    const w0 = workBytes, d0 = doneBytes;
+    const onBytes = (kind, n) => { workBytes += n; if (kind === 'copy') doneBytes += n; tick(); };
     try {
       if (!src) throw new Error('読み込めません');
-      const r = await copyOne(it, dirOf(it), src);
+      const r = await copyOne(it, dirOf(it), src, onBytes);
       const where = dest.name + '/' + (it.copyDir && it.copyDir !== dest ? it.copyDir.name + '/' : '') + (it.copyName || '');
       if (r === 'copied'){ copied++; it.copyOk = true; it.copyNote = 'コピー済み'; it.copyPath = where; }
       else if (r === 'exists'){ exists++; it.copyOk = true; it.copyNote = 'コピー先に同じファイルあり（スキップ）'; it.copyPath = where; }
@@ -1238,10 +1278,11 @@ async function runCopy(){
       }
     }
     doneFiles++;
-    doneBytes += src ? src.size : 0;
-    el.progress.value = doneBytes;
+    // スキップ・失敗した分も含めて、このファイルの分を進めておく
+    const sz = src ? src.size : 0;
+    workBytes = w0 + sz * 2; doneBytes = d0 + sz;
     renderRow(it);
-    tick();
+    tick(true);
   });
   if (state.cancel) stopped = stopped || 'cancel';
   setBusy(false);
