@@ -116,6 +116,7 @@ td.sel input{width:16px;height:16px}
     <div class="row">
       <label class="opt"><input type="checkbox" id="useMtime"> 撮影日時がない写真はファイル更新日時を使う</label>
       <label class="opt"><input type="checkbox" id="byDate"> コピー先を日付ごとのフォルダに分ける</label>
+      <label class="opt"><input type="checkbox" id="fullVerify"> コピー後にファイル全体を照合する（遅い）</label>
       <button id="clearBtn" type="button" disabled>一覧をクリア</button>
       <button id="installBtn" type="button" hidden>アプリとしてインストール</button>
     </div>
@@ -140,7 +141,9 @@ const FILE_TIMEOUT = 20000;       // 1ファイルの解析タイムアウト(ms
 const MAX_FILES = 20000;          // 1回で扱うファイル数の上限
 const MAX_DEPTH = 4;              // サブフォルダをたどる深さ
 const COPY_PARALLEL = 1;          // コピーは1件ずつ（SD・HDは同時に読み書きするとヘッドの往復で遅くなる）
-const COPY_CHUNK = 16 * 1024 * 1024; // コピー時に一度に読み書きする量。次の塊を読みながら書く
+const COPY_CHUNK = 32 * 1024 * 1024; // コピー時に一度に書く量（中止はこの単位で効く）
+const SAMPLE_SIZE = 1024 * 1024;      // コピー後の簡易照合で比べる1か所の大きさ
+const SAMPLE_COUNT = 8;               // 簡易照合で比べる場所の数（先頭・末尾を含む）
 const VERIFY_PARALLEL = 1;        // 照合も1件ずつ（理由はコピーと同じ）
 const DELETE_PARALLEL = 8;        // コピー時に照合済みのファイルを同時に削除する数
 const HEAD_SIZE = 256 * 1024;
@@ -151,7 +154,7 @@ const $ = id => document.getElementById(id);
 const el = { pickBtn:$('pickBtn'), useMtime:$('useMtime'), summary:$('summary'), unsupported:$('unsupported'),
   progressBox:$('progressBox'), progress:$('progress'), msg:$('msg'), tbody:$('tbody'),
   cancelBtn:$('cancelBtn'), lastBtn:$('lastBtn'), installBtn:$('installBtn'), clearBtn:$('clearBtn'), renameBtn:$('renameBtn'), undoBtn:$('undoBtn'),
-  copyBtn:$('copyBtn'), checkAll:$('checkAll'), deleteBtn:$('deleteBtn'), after:$('after'), byDate:$('byDate'), confirmBox:$('confirmBox'), confirmText:$('confirmText'), yesBtn:$('yesBtn'), noBtn:$('noBtn') };
+  copyBtn:$('copyBtn'), checkAll:$('checkAll'), deleteBtn:$('deleteBtn'), after:$('after'), byDate:$('byDate'), fullVerify:$('fullVerify'), confirmBox:$('confirmBox'), confirmText:$('confirmText'), yesBtn:$('yesBtn'), noBtn:$('noBtn') };
 
 /* ドラッグ＆ドロップは使わない（誤ってドロップしてもページが切り替わらないように無効化） */
 ['dragover','drop'].forEach(t => window.addEventListener(t, e => { e.preventDefault(); if (t === 'drop') setMsg('ドラッグ＆ドロップには対応していません。「フォルダを選ぶ」を使ってください。'); }));
@@ -696,6 +699,7 @@ function updateSummary(){
   el.deleteBtn.classList.toggle('danger', nRaw > 0);
   setSub('copySub', nCopy ? `${nCopy}件` : 'チェックしたファイル');
   el.byDate.disabled = state.busy;
+  el.fullVerify.disabled = state.busy;
   el.pickBtn.disabled = state.busy || !supported();
   el.lastBtn.disabled = state.busy;
   el.useMtime.disabled = state.busy;
@@ -716,6 +720,7 @@ function setBusy(b){
   el.progressBox.hidden = !b;
   el.confirmBox.hidden = true;
   if (!b) state.cancel = false;
+  el.cancelBtn.disabled = false; el.cancelBtn.textContent = '中止';
   updateSummary();
 }
 
@@ -879,7 +884,13 @@ el.tbody.addEventListener('click', e => {
   state.lastSel = idx;
   updateSummary();
 });
-el.cancelBtn.addEventListener('click', () => { state.cancel = true; });
+// 中止：フラグを立て、処理中のファイルも塊の区切りで止める。押したことがすぐ分かるように表示を変える
+el.cancelBtn.addEventListener('click', () => {
+  if (!state.busy || state.cancel) return;
+  state.cancel = true;
+  el.cancelBtn.disabled = true; el.cancelBtn.textContent = '中止しています…';
+  setMsg('中止しています…（処理中のファイルを片付けています）');
+});
 
 function resetTable(text){
   el.tbody.textContent = '';
@@ -1155,34 +1166,22 @@ async function runDelete(){
   if (state.items.length && state.items.every(i => i.deleted)) resetTable('ファイルはすべて削除しました');
 }
 
-// 塊ごとのチェックサム（32ビット×2本）。コピー元を2回読まずに照合するために使う
-function sumChunk(buf, h){
-  const n32 = buf.byteLength >> 2;
-  const a = new Uint32Array(buf, 0, n32);
-  let h1 = h[0], h2 = h[1];
-  for (let i = 0; i < n32; i++){
-    const v = a[i];
-    h1 = Math.imul(h1 ^ v, 0x5bd1e995); h1 ^= h1 >>> 15;
-    h2 = (Math.imul(h2, 0x01000193) + v) | 0;
+const cancelError = () => Object.assign(new Error('中止'), { name: 'AbortError' });
+// コピー元とコピー先の数か所（先頭・末尾・等間隔）を読み比べる
+async function sampleSame(a, b){
+  if (a.size !== b.size) return false;
+  if (a.size <= SAMPLE_SIZE * SAMPLE_COUNT) return sameContent(a, b, () => {});
+  const span = a.size - SAMPLE_SIZE;
+  for (let k = 0; k < SAMPLE_COUNT; k++){
+    const off = Math.floor(span * k / (SAMPLE_COUNT - 1));
+    const [x, y] = await Promise.all([a.slice(off, off + SAMPLE_SIZE).arrayBuffer(), b.slice(off, off + SAMPLE_SIZE).arrayBuffer()]);
+    const ax = new Uint32Array(x), bx = new Uint32Array(y);
+    for (let i = 0; i < ax.length; i++) if (ax[i] !== bx[i]) return false;
   }
-  const b = new Uint8Array(buf);
-  for (let i = n32 << 2; i < b.length; i++){ h1 = Math.imul(h1 ^ b[i], 0x5bd1e995); h1 ^= h1 >>> 15; h2 = (Math.imul(h2, 0x01000193) + b[i]) | 0; }
-  h[0] = h1; h[1] = h2;
-}
-// ファイルを塊で順に読み、次の塊を先読みしながら each(buf) を呼ぶ
-async function readChunks(file, each){
-  const read = off => file.slice(off, Math.min(file.size, off + COPY_CHUNK)).arrayBuffer();
-  let next = file.size ? read(0) : null;
-  try {
-    for (let off = 0; off < file.size; off += COPY_CHUNK){
-      const buf = await next;
-      next = off + COPY_CHUNK < file.size ? read(off + COPY_CHUNK) : null;
-      await each(buf);
-    }
-  } catch (e){ if (next) next.catch(() => {}); throw e; }
+  return true;
 }
 
-async function copyOne(it, dir, src, onBytes){
+async function copyOne(it, dir, src, onBytes, full){
   const name = it.newName;
   let existing = null;
   try { existing = await (await dir.getFileHandle(name)).getFile(); }
@@ -1192,20 +1191,25 @@ async function copyOne(it, dir, src, onBytes){
     it.copyDir = dir; it.copyName = name; it.checked = null;   // 中身は削除時に照合する
     return 'exists';
   }
+  if (state.cancel) throw cancelError();
   const fh = await dir.getFileHandle(name, { create: true });
   let w = null;
   try {
-    // SDから読む・HDに書くを重ねて進める（コピー元は1回しか読まない）
-    const hs = [0x811c9dc5, 0x2545f491];
+    // ファイルの一部（Blob）をそのまま渡す。読み書きはChrome本体が行うので、ページ側でデータを抱えずに済み速い
     w = await fh.createWritable();
-    await readChunks(src, async buf => { sumChunk(buf, hs); await w.write(buf); onBytes('copy', buf.byteLength); });
+    for (let off = 0; off < src.size; off += COPY_CHUNK){
+      if (state.cancel) throw cancelError();
+      const end = Math.min(src.size, off + COPY_CHUNK);
+      await w.write(src.slice(off, end));
+      onBytes('copy', end - off);
+    }
+    if (state.cancel) throw cancelError();
     await w.close(); w = null;
     const out = await fh.getFile();
     if (out.size !== src.size) throw new Error('サイズが一致しません');
-    // 書いたファイルを読み直してチェックサムを照合する。削除時の照合を省ける
-    const hd = [0x811c9dc5, 0x2545f491];
-    await readChunks(out, async buf => { sumChunk(buf, hd); onBytes('verify', buf.byteLength); });
-    if (hs[0] !== hd[0] || hs[1] !== hd[1]) throw new Error('コピー後の照合で一致しません');
+    // 照合：通常は数か所を読み比べる（速い）。設定でファイル全体の照合も選べる
+    const ok = full ? await sameContent(src, out, n => onBytes('verify', n)) : await sampleSame(src, out);
+    if (!ok) throw new Error('コピー後の照合で一致しません');
     it.copyDir = dir; it.copyName = name;
     it.checked = { srcSize: src.size, srcTime: src.lastModified, dstSize: out.size, dstTime: out.lastModified };
     return 'copied';
@@ -1222,6 +1226,7 @@ async function runCopy(){
   const dest = state.copyDest;
   const list = toCopy().sort((a, b) => a.newName.localeCompare(b.newName));
   const byDate = el.byDate.checked;
+  const full = el.fullVerify.checked;
   setBusy(true);
   setMsg('コピーの準備をしています…');
   // ファイル情報は1回だけ取得して使い回す
@@ -1241,8 +1246,9 @@ async function runCopy(){
     }
   }
   const dirOf = it => dirs.get(byDate && it.eff ? `${it.eff.d.y}-${pad(it.eff.d.mo)}-${pad(it.eff.d.d)}` : '') || dest;
-  // 進み具合はコピーと照合の両方で数える（バーの長さは合計×2）
-  el.progress.max = Math.max(1, totalBytes * 2); el.progress.value = 0;
+  // 進み具合：全体照合ありならコピーと照合の両方で数える（バーの長さは合計×2）
+  const factor = full ? 2 : 1;
+  el.progress.max = Math.max(1, totalBytes * factor); el.progress.value = 0;
   let doneBytes = 0, workBytes = 0, doneFiles = 0, copied = 0, exists = 0, conflict = 0, failed = 0, stopped = '';
   const t0 = Date.now();
   let lastTick = 0;
@@ -1251,26 +1257,32 @@ async function runCopy(){
     if (!force && now - lastTick < 250) return;
     lastTick = now;
     el.progress.value = workBytes;
+    if (state.cancel) return;   // 「中止しています…」の表示を残す
     const sec = (now - t0) / 1000;
     const rate = sec > 1 ? `　${fmtSize(doneBytes / sec)}/秒` : '';
     setMsg(`コピー中… ${doneFiles} / ${list.length}（${fmtSize(doneBytes)} / ${fmtSize(totalBytes)}）${rate}`);
   };
   // 1件ずつ順番にコピーする（同時に進めるとSD・HDの読み書きが入り乱れて遅くなる）
   await runPool(list, COPY_PARALLEL, async it => {
-    if (stopped) return;
+    if (stopped || state.cancel) return;
     const src = srcs.get(it);
     const w0 = workBytes, d0 = doneBytes;
     const onBytes = (kind, n) => { workBytes += n; if (kind === 'copy') doneBytes += n; tick(); };
     try {
       if (!src) throw new Error('読み込めません');
-      const r = await copyOne(it, dirOf(it), src, onBytes);
+      const r = await copyOne(it, dirOf(it), src, onBytes, full);
       const where = dest.name + '/' + (it.copyDir && it.copyDir !== dest ? it.copyDir.name + '/' : '') + (it.copyName || '');
       if (r === 'copied'){ copied++; it.copyOk = true; it.copyNote = 'コピー済み'; it.copyPath = where; }
       else if (r === 'exists'){ exists++; it.copyOk = true; it.copyNote = 'コピー先に同じファイルあり（スキップ）'; it.copyPath = where; }
       else { conflict++; it.copyOk = false; it.copyDir = null; it.copyNote = 'コピー先に同じ名前の別ファイルあり（上書きしません）'; }
     } catch (e){
-      failed++; it.copyOk = false; it.copyDir = null;
+      it.copyOk = false; it.copyDir = null;
       const n = (e && e.name) || '';
+      if (n === 'AbortError' && state.cancel){
+        it.copyNote = '中止したためコピーしていません';
+        doneFiles++; renderRow(it); tick(true); return;
+      }
+      failed++;
       it.copyNote = 'コピーできませんでした（' + (n || (e && e.message) || 'エラー') + '）';
       if (n === 'QuotaExceededError') stopped = 'full';
       else if (n === 'NotFoundError' || n === 'NotReadableError'){
@@ -1280,7 +1292,7 @@ async function runCopy(){
     doneFiles++;
     // スキップ・失敗した分も含めて、このファイルの分を進めておく
     const sz = src ? src.size : 0;
-    workBytes = w0 + sz * 2; doneBytes = d0 + sz;
+    workBytes = w0 + sz * factor; doneBytes = d0 + sz;
     renderRow(it);
     tick(true);
   });
