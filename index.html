@@ -99,7 +99,7 @@ td.sel input{width:16px;height:16px}
   <div class="msg err" id="unsupported" hidden>このブラウザでは使えません。Google Chromeで開いてください。</div>
 
   <ol class="steps">
-    <li><button class="step" id="pickBtn" type="button"><span class="num">1</span><span class="lbl">フォルダを選ぶ</span><span class="sub">SDカードのDCIM</span></button></li>
+    <li><button class="step" id="pickBtn" type="button"><span class="num">1</span><span class="lbl">フォルダを選ぶ</span><span class="sub">SDカード全体でOK</span></button></li>
     <li><button class="step" id="renameBtn" type="button" disabled><span class="num">2</span><span class="lbl">名前を変更</span><span class="sub" id="renameSub">撮影日時の名前に</span></button></li>
     <li><button class="step" id="copyBtn" type="button" disabled><span class="num">3</span><span class="lbl">HDにコピー</span><span class="sub" id="copySub">チェックしたファイル</span></button></li>
     <li><button class="step" id="deleteBtn" type="button" disabled><span class="num">4</span><span class="lbl">SDから削除</span><span class="sub" id="deleteSub">コピー済みは照合して削除</span></button></li>
@@ -152,6 +152,7 @@ const SAMPLE_SIZE = 1024 * 1024;      // コピー後の簡易照合で比べる
 const SAMPLE_COUNT = 8;               // 簡易照合で比べる場所の数（先頭・末尾を含む）
 const VERIFY_PARALLEL = 1;        // 照合も1件ずつ（理由はコピーと同じ）
 const DELETE_PARALLEL = 8;        // コピー時に照合済みのファイルを同時に削除する数
+const DEST_DEPTH = 2;               // コピー先で同じ録画を探すサブフォルダの深さ（日付フォルダなど）
 const HEAD_SIZE = 256 * 1024;
 
 /* ---------------- 状態 ---------------- */
@@ -663,6 +664,8 @@ function toCopy(){ return copyable().filter(i => i.sel !== false); }
 function toRename(){ return state.items.filter(i => !i.deleted && !i.renamed && i.newName && i.newName !== i.name); }
 function selectable(){ return state.items.filter(i => !i.deleted && i.status !== 'pending' && i.status !== 'reading'); }
 function toDelete(){ return selectable().filter(i => i.sel !== false); }
+// 実際に消す対象。HDで確認できた録画が1件でもあれば、確認できていない録画は残す
+function delTargets(){ const l = toDelete(), v = l.filter(verified); return v.length ? v : l; }
 function verified(it){ return !!(it.copyOk && it.copyDir && it.copyName); }
 
 function nSelectableCount(){ return selectable().length; }
@@ -697,11 +700,12 @@ function updateSummary(){
   el.checkAll.checked = nSelectable > 0 && nSel === nSelectable;
   el.checkAll.indeterminate = nSel > 0 && nSel < nSelectable;
   el.copyBtn.disabled = state.busy || nCopy === 0 || done !== total;
-  const nDel = toDelete().length;
+  const nDel = delTargets().length;
   el.deleteBtn.hidden = false;
   el.deleteBtn.disabled = state.busy || nDel === 0 || done !== total;
-  const nRaw = toDelete().filter(i => !verified(i)).length;
-  setSub('deleteSub', nRaw ? `${nDel}件（未コピー${nRaw}件を含む）` : (nDel ? `${nDel}件` : 'コピー済みは照合して削除'));
+  const nRaw = delTargets().filter(i => !verified(i)).length;
+  const nKeep = toDelete().length - nDel;
+  setSub('deleteSub', nRaw ? `${nDel}件（未コピー${nRaw}件を含む）` : (nDel ? `${nDel}件` + (nKeep ? `（未コピー${nKeep}件は残す）` : '') : 'コピー済みは照合して削除'));
   el.deleteBtn.classList.toggle('danger', nRaw > 0);
   setSub('copySub', nCopy ? `${nCopy}件` : 'チェックしたファイル');
   el.byDate.disabled = state.busy;
@@ -736,8 +740,8 @@ function supported(){
 }
 const SKIP_DIRS = /^(System Volume Information|\$RECYCLE\.BIN|\.Trashes|\.Spotlight-V100|\.fseventsd)$/i;
 
-async function scanDir(dirHandle, path, depth, out){
-  const dir = { handle: dirHandle, path, names: [] };
+async function scanDir(dirHandle, path, depth, out, parent){
+  const dir = { handle: dirHandle, path, names: [], parent: parent || null };
   out.dirs.push(dir);
   const subs = [];
   for await (const [name, h] of dirHandle.entries()){
@@ -753,7 +757,7 @@ async function scanDir(dirHandle, path, depth, out){
     }
   }
   subs.sort((a, b) => a[0].localeCompare(b[0], 'ja', { numeric: true }));
-  for (const [name, h] of subs) await scanDir(h, path ? path + '/' + name : name, depth + 1, out);
+  for (const [name, h] of subs) await scanDir(h, path ? path + '/' + name : name, depth + 1, out, dir);
 }
 
 el.pickBtn.addEventListener('click', async () => {
@@ -842,17 +846,19 @@ async function loadSeen(){
   const db = await idb();
   return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get('seen'); q.onsuccess = () => res(q.result || []); q.onerror = () => rej(q.error); });
 }
-async function findSeen(list, root){
-  for (const r of list){ try { if (await r.root.isSameEntry(root)) return r; } catch(e){} }
-  return null;
-}
+// a が b と同じか、b を含むフォルダか
+async function covers(a, b){ try { return (await a.isSameEntry(b)) || (await a.resolve(b)) !== null; } catch(e){ return false; } }
 async function saveSeen(){
   if (!state.tracked || !state.root) return;
   try {
     const files = state.items.filter(i => i.file && !i.deleted).map(i => ({ k: seenKey(i.file), copied: verified(i) }));
-    const list = await loadSeen();
-    const old = await findSeen(list, state.root);
-    const rest = list.filter(r => r !== old);
+    const gone = new Set(state.items.filter(i => i.file && i.deleted).map(i => seenKey(i.file)));
+    const rest = [];
+    for (const r of await loadSeen()){
+      if (await covers(state.root, r.root)) continue;   // 今回のフォルダに含まれる記録はまとめる
+      r.files = r.files.filter(f => !gone.has(f.k));    // 上のフォルダの記録からも、アプリで削除した分を除く
+      rest.push(r);
+    }
     // 知らせた分は「問題なし」が押されるまで残し、次に開いたときも知らせる
     rest.unshift({ root: state.root, files: files.concat(state.missing) });
     const db = await idb();
@@ -862,12 +868,15 @@ async function saveSeen(){
 async function checkSeen(){
   if (!state.tracked) return;
   try {
-    const old = await findSeen(await loadSeen(), state.root);
-    if (old){
+    const missing = [], known = new Set();
+    for (const old of await loadSeen()){
+      if (!(await covers(state.root, old.root))) continue;
       const now = new Map();   // 同じサイズ・時刻のファイルが複数あっても数が合うように数える
       for (const i of state.items) if (i.file){ const k = seenKey(i.file); now.set(k, (now.get(k) || 0) + 1); }
-      state.missing = old.files.filter(f => { const n = now.get(f.k) || 0; if (n) now.set(f.k, n - 1); return !n; });
+      const lost = old.files.filter(f => { const n = now.get(f.k) || 0; if (n) now.set(f.k, n - 1); return !n && !known.has(f.k); });
+      for (const f of lost){ missing.push(f); known.add(f.k); }
     }
+    state.missing = missing;
   } catch(e){}
   const n = state.missing.length;
   if (n){
@@ -1089,7 +1098,7 @@ el.copyBtn.addEventListener('click', async () => {
   for (const it of list){ try { total += (await it.handle.getFile()).size; } catch(e){} }
   state.copyDest = dest;
   state.pending = 'copy';
-  el.confirmText.textContent = `${list.length}件（${fmtSize(total)}）を「${dest.name}」にコピーします。よろしいですか？`;
+  el.confirmText.textContent = `${list.length}件（${fmtSize(total)}）を「${dest.name}」にコピーします。すでに同じ録画があるもの（日付フォルダの中も探します）はコピーしません。よろしいですか？`;
   el.yesBtn.textContent = 'コピーする';
   el.confirmBox.hidden = false;
 });
@@ -1098,15 +1107,17 @@ el.noBtn.addEventListener('click', () => { state.pending = ''; el.yesBtn.textCon
 /* ---------------- SDカードから削除（コピー確認済みのものだけ） ---------------- */
 el.deleteBtn.addEventListener('click', () => {
   if (state.busy) return;
-  const n = toDelete().length;
+  const n = delTargets().length;
   if (!n) return;
   state.pending = 'delete';
-  const list = toDelete();
+  const list = delTargets();
+  const keep = toDelete().length - n;
   const okCount = list.filter(verified).length;
   const rawCount = list.length - okCount;
   let t = `選択した${n}件をSDカードから削除します（ゴミ箱には入りません）。`;
   if (okCount) t += ` うち${okCount}件はコピー済みで、削除前にコピー先と中身を照合します。`;
   if (rawCount) t += ` ${rawCount}件はこのアプリでコピーしていないファイルです。削除すると元に戻せません。`;
+  if (keep) t += ` HDで確認できていない${keep}件は残します。`;
   el.confirmText.textContent = t;
   el.yesBtn.textContent = '削除する';
   el.confirmBox.hidden = false;
@@ -1134,7 +1145,7 @@ async function sameContent(a, b, onBytes){
 async function runDelete(){
   state.pending = '';
   el.yesBtn.textContent = '変更する';
-  const list = toDelete();
+  const list = delTargets();
   setBusy(true);
   el.after.hidden = true;
   setMsg('削除の準備をしています…');
@@ -1171,7 +1182,7 @@ async function runDelete(){
       await it.dir.handle.removeEntry(it.name);
       if (it.dir.names.includes('._' + it.name)){ try { await it.dir.handle.removeEntry('._' + it.name); } catch(_){} }   // Macが作る付属ファイル
       const k = it.dir.names.indexOf(it.name); if (k >= 0) it.dir.names.splice(k, 1);
-      it.deleted = true; it.sel = false; deleted++;
+      it.deleted = true; it.sel = false; it.dir.emptied = true; deleted++;
       if (!it.copyPath) it.copyPath = '';
     } catch (e){
       failed++;
@@ -1215,6 +1226,13 @@ async function runDelete(){
       for (const n of names){ try { await d.handle.removeEntry(n); } catch(_){} }
     } catch(_){}
   }
+  // 録画を消して空になったフォルダも消す（中身が残っていれば消えない）。カード直下のDCIMは残す
+  for (const d0 of state.dirs.filter(d => d.emptied)){
+    for (let d = d0; d.parent && d.path !== 'DCIM'; d = d.parent){
+      try { await d.parent.handle.removeEntry(d.path.split('/').pop()); } catch(_){ break; }
+      state.dirs = state.dirs.filter(x => x !== d);
+    }
+  }
   await saveSeen();
   setBusy(false);
   updateSummary();
@@ -1236,12 +1254,13 @@ async function runDelete(){
 
 const cancelError = () => Object.assign(new Error('中止'), { name: 'AbortError' });
 // コピー元とコピー先の数か所（先頭・末尾・等間隔）を読み比べる
-async function sampleSame(a, b){
+async function sampleSame(a, b, count = SAMPLE_COUNT){
   if (a.size !== b.size) return false;
-  if (a.size <= SAMPLE_SIZE * SAMPLE_COUNT) return sameContent(a, b, () => {});
+  if (a.size <= SAMPLE_SIZE * count) return sameContent(a, b, () => {});
   const span = a.size - SAMPLE_SIZE;
-  for (let k = 0; k < SAMPLE_COUNT; k++){
-    const off = Math.floor(span * k / (SAMPLE_COUNT - 1));
+  for (let k = 0; k < count; k++){
+    if (state.cancel) throw cancelError();
+    const off = Math.floor(span * k / (count - 1));
     const [x, y] = await Promise.all([a.slice(off, off + SAMPLE_SIZE).arrayBuffer(), b.slice(off, off + SAMPLE_SIZE).arrayBuffer()]);
     const ax = new Uint32Array(x), bx = new Uint32Array(y);
     for (let i = 0; i < ax.length; i++) if (ax[i] !== bx[i]) return false;
@@ -1249,16 +1268,45 @@ async function sampleSame(a, b){
   return true;
 }
 
-async function copyOne(it, dir, src, onBytes, full){
-  const name = it.newName;
-  let existing = null;
-  try { existing = await (await dir.getFileHandle(name)).getFile(); }
-  catch (e){ if (!e || e.name !== 'NotFoundError') throw e; }
-  if (existing){
-    if (existing.size !== src.size) return 'conflict';   // 上書きはしない
-    it.copyDir = dir; it.copyName = name; it.checked = null;   // 中身は削除時に照合する
-    return 'exists';
+// コピー先の中（日付フォルダなど）から、これからコピーする名前と同じファイルがあるフォルダを探す
+async function indexDest(dest, wanted){
+  const found = new Map();
+  let dated = false, n = 0;
+  async function walk(dir, depth){
+    const subs = [];
+    for await (const [name, h] of dir.entries()){
+      if (state.cancel) return;
+      if (h.kind === 'file'){
+        const k = name.toLowerCase();
+        if (depth > 0 && wanted.has(k)){ if (!found.has(k)) found.set(k, []); found.get(k).push(dir); }
+        if (++n % 500 === 0){ setMsg(`コピー先を確認しています… ${n}件`); await sleep(0); }
+      } else if (!name.startsWith('.') && !SKIP_DIRS.test(name)){
+        if (depth === 0 && /^20\d{6}$/.test(name)) dated = true;
+        if (depth < DEST_DEPTH) subs.push(h);
+      }
+    }
+    for (const h of subs){ try { await walk(h, depth + 1); } catch(e){} }   // 開けないフォルダは飛ばす
   }
+  await walk(dest, 0);
+  return { found, dated };
+}
+
+async function copyOne(it, dir, src, onBytes, full, others){
+  const name = it.newName;
+  let taken = false;
+  for (const d of [dir, ...others]){
+    let existing = null;
+    try { existing = await (await d.getFileHandle(name)).getFile(); }
+    catch (e){ if (!e || e.name !== 'NotFoundError') throw e; }
+    if (!existing) continue;
+    // 先頭・中央・末尾を比べて同じ録画か確かめる（全体は削除時に照合する）
+    if (existing.size === src.size && await sampleSame(src, existing, 3)){
+      it.copyDir = d; it.copyName = name; it.checked = null;
+      return 'exists';
+    }
+    if (d === dir) taken = true;
+  }
+  if (taken) return 'conflict';   // 上書きはしない
   if (state.cancel) throw cancelError();
   const fh = await dir.getFileHandle(name, { create: true });
   let w = null;
@@ -1303,17 +1351,25 @@ async function runCopy(){
   for (const it of list){
     try { const f = await it.handle.getFile(); srcs.set(it, f); totalBytes += f.size; } catch(e){ srcs.set(it, null); }
   }
+  let index = { found: new Map(), dated: false };
+  try { index = await indexDest(dest, new Set(list.map(i => i.newName.toLowerCase()))); } catch(e){}
+  // コピー先に 20261222 のような日付フォルダがあれば、同じ形式の日付フォルダに入れる
+  const dateKey = it => {
+    if (!it.eff || !(byDate || index.dated)) return '';
+    const d = it.eff.d, sep = index.dated ? '' : '-';
+    return [d.y, pad(d.mo), pad(d.d)].join(sep);
+  };
   // 日付フォルダは先に作っておく（同時に作ろうとしないように）
   const dirs = new Map();
   for (const it of list){
-    let key = '';
-    if (byDate && it.eff){ const d = it.eff.d; key = `${d.y}-${pad(d.mo)}-${pad(d.d)}`; }
+    if (state.cancel) break;
+    const key = dateKey(it);
     if (!dirs.has(key)){
       try { dirs.set(key, key ? await dest.getDirectoryHandle(key, { create: true }) : dest); }
       catch (e){ dirs.set(key, null); }
     }
   }
-  const dirOf = it => dirs.get(byDate && it.eff ? `${it.eff.d.y}-${pad(it.eff.d.mo)}-${pad(it.eff.d.d)}` : '') || dest;
+  const dirOf = it => dirs.get(dateKey(it)) || dest;
   // 進み具合：全体照合ありならコピーと照合の両方で数える（バーの長さは合計×2）
   const factor = full ? 2 : 1;
   el.progress.max = Math.max(1, totalBytes * factor); el.progress.value = 0;
@@ -1338,7 +1394,7 @@ async function runCopy(){
     const onBytes = (kind, n) => { workBytes += n; if (kind === 'copy') doneBytes += n; tick(); };
     try {
       if (!src) throw new Error('読み込めません');
-      const r = await copyOne(it, dirOf(it), src, onBytes, full);
+      const r = await copyOne(it, dirOf(it), src, onBytes, full, index.found.get(it.newName.toLowerCase()) || []);
       const where = dest.name + '/' + (it.copyDir && it.copyDir !== dest ? it.copyDir.name + '/' : '') + (it.copyName || '');
       if (r === 'copied'){ copied++; it.copyOk = true; it.copyNote = 'コピー済み'; it.copyPath = where; }
       else if (r === 'exists'){ exists++; it.copyOk = true; it.copyNote = 'コピー先に同じファイルあり（スキップ）'; it.copyPath = where; }
