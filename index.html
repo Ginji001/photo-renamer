@@ -85,6 +85,10 @@ button.danger-outline{border-color:var(--err);color:var(--err)}
 tr.deleted{display:none}
 th.sel,td.sel{width:34px;padding-right:0}
 td.sel input{width:16px;height:16px}
+.trash-note{margin:12px 0 0;font-size:13px;color:var(--warn)}
+.lost{margin-top:12px;padding:12px 14px;border:1.5px solid var(--err);border-radius:10px;font-size:14px;line-height:1.8}
+.lost b{color:var(--err)}
+.lost button{margin-top:8px}
 .after{margin-top:12px;padding:12px 14px;border-radius:10px;background:var(--row-skip);font-size:14px;line-height:1.8}
 </style>
 </head>
@@ -100,6 +104,8 @@ td.sel input{width:16px;height:16px}
     <li><button class="step" id="copyBtn" type="button" disabled><span class="num">3</span><span class="lbl">HDにコピー</span><span class="sub" id="copySub">チェックしたファイル</span></button></li>
     <li><button class="step" id="deleteBtn" type="button" disabled><span class="num">4</span><span class="lbl">SDから削除</span><span class="sub" id="deleteSub">コピー済みは照合して削除</span></button></li>
   </ol>
+  <p class="trash-note">録画を消すときは「4 SDから削除」で。Finderでゴミ箱に入れると、見えないままSDカードが満杯になります。</p>
+  <div class="lost" id="lost" role="alert" hidden><div id="lostText"></div><button id="lostBtn" type="button">問題なし（フォーマット済み・別のカード）</button></div>
   <div class="row tools">
     <button id="lastBtn" type="button" hidden>前回のフォルダを開く</button>
     <button id="undoBtn" type="button" hidden>名前を元に戻す</button>
@@ -154,7 +160,7 @@ const $ = id => document.getElementById(id);
 const el = { pickBtn:$('pickBtn'), useMtime:$('useMtime'), summary:$('summary'), unsupported:$('unsupported'),
   progressBox:$('progressBox'), progress:$('progress'), msg:$('msg'), tbody:$('tbody'),
   cancelBtn:$('cancelBtn'), lastBtn:$('lastBtn'), installBtn:$('installBtn'), clearBtn:$('clearBtn'), renameBtn:$('renameBtn'), undoBtn:$('undoBtn'),
-  copyBtn:$('copyBtn'), checkAll:$('checkAll'), deleteBtn:$('deleteBtn'), after:$('after'), byDate:$('byDate'), fullVerify:$('fullVerify'), confirmBox:$('confirmBox'), confirmText:$('confirmText'), yesBtn:$('yesBtn'), noBtn:$('noBtn') };
+  copyBtn:$('copyBtn'), checkAll:$('checkAll'), deleteBtn:$('deleteBtn'), after:$('after'), lost:$('lost'), lostText:$('lostText'), lostBtn:$('lostBtn'), byDate:$('byDate'), fullVerify:$('fullVerify'), confirmBox:$('confirmBox'), confirmText:$('confirmText'), yesBtn:$('yesBtn'), noBtn:$('noBtn') };
 
 /* ドラッグ＆ドロップは使わない（誤ってドロップしてもページが切り替わらないように無効化） */
 ['dragover','drop'].forEach(t => window.addEventListener(t, e => { e.preventDefault(); if (t === 'drop') setMsg('ドラッグ＆ドロップには対応していません。「フォルダを選ぶ」を使ってください。'); }));
@@ -781,7 +787,7 @@ async function openRoot(root){
       }
     }
   } catch(e){}
-  state.items = []; state.dirs = []; state.rootName = root.name; state.root = root; el.after.hidden = true;
+  state.items = []; state.dirs = []; state.rootName = root.name; state.root = root; state.missing = []; state.tracked = false; el.after.hidden = true; el.lost.hidden = true;
   el.tbody.textContent = '';
   setBusy(true);
   const out = { dirs: [], files: [], truncated: false };
@@ -800,7 +806,13 @@ async function openRoot(root){
   }
   el.tbody.appendChild(frag);
   setBusy(false);
-  if (!state.items.length){ resetTable('このフォルダにはファイルが見つかりませんでした'); return; }
+  state.tracked = !out.truncated;   // 全部を見られたときだけ、前回との比較に使う
+  if (!state.items.length){
+    resetTable('このフォルダにはファイルが見つかりませんでした');
+    await checkSeen();
+    if (el.lost.hidden) showLost('録画が1件もありません。', '録画したはずなら、SDカードのゴミ箱に入っている可能性があります。カメラでフォーマットせず、Finderのゴミ箱に「DCIM」がないか確認してください。', false);
+    return;
+  }
   if (out.truncated) setMsg(`ファイルが多すぎるため、最初の${MAX_FILES}件だけを対象にしています。`, 'err');
   runAnalysis();
 }
@@ -820,6 +832,59 @@ async function loadLastDir(){
   try { const db = await idb(); return await new Promise(res => { const q = db.transaction('kv').objectStore('kv').get('lastDir'); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); }); }
   catch(e){ return null; }
 }
+
+/* ---------------- 前回あった録画が消えていないかの確認（このブラウザ内のみに記録） ----------------
+   FinderでDCIMをゴミ箱に入れると、録画はカードの隠しフォルダ .Trashes に残り、カメラからもこのアプリからも見えない。
+   アプリで消していない録画が次に開いたとき無くなっていたら、フォーマットする前に知らせる。 */
+const SEEN_ROOTS = 5;             // 記録しておくフォルダの数
+const seenKey = f => f.size + ':' + f.lastModified;   // 名前は変わるため、サイズと更新時刻で見分ける
+async function loadSeen(){
+  const db = await idb();
+  return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get('seen'); q.onsuccess = () => res(q.result || []); q.onerror = () => rej(q.error); });
+}
+async function findSeen(list, root){
+  for (const r of list){ try { if (await r.root.isSameEntry(root)) return r; } catch(e){} }
+  return null;
+}
+async function saveSeen(){
+  if (!state.tracked || !state.root) return;
+  try {
+    const files = state.items.filter(i => i.file && !i.deleted).map(i => ({ k: seenKey(i.file), copied: verified(i) }));
+    const list = await loadSeen();
+    const old = await findSeen(list, state.root);
+    const rest = list.filter(r => r !== old);
+    // 知らせた分は「問題なし」が押されるまで残し、次に開いたときも知らせる
+    rest.unshift({ root: state.root, files: files.concat(state.missing) });
+    const db = await idb();
+    await new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(rest.slice(0, SEEN_ROOTS), 'seen'); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  } catch(e){}
+}
+async function checkSeen(){
+  if (!state.tracked) return;
+  try {
+    const old = await findSeen(await loadSeen(), state.root);
+    if (old){
+      const now = new Map();   // 同じサイズ・時刻のファイルが複数あっても数が合うように数える
+      for (const i of state.items) if (i.file){ const k = seenKey(i.file); now.set(k, (now.get(k) || 0) + 1); }
+      state.missing = old.files.filter(f => { const n = now.get(f.k) || 0; if (n) now.set(f.k, n - 1); return !n; });
+    }
+  } catch(e){}
+  const n = state.missing.length;
+  if (n){
+    const raw = state.missing.filter(f => !f.copied).length;
+    showLost(`前回あった録画${n}件が見えません${raw ? `（うち${raw}件はコピー未確認）` : ''}。`,
+      'SDカードのゴミ箱に入っている可能性があります。カメラでフォーマットせず、Finderのゴミ箱に「DCIM」がないか確認してください。', true);
+  }
+  await saveSeen();
+}
+function showLost(title, text, ack){
+  el.lostText.textContent = '';
+  const b = document.createElement('b'); b.textContent = title;
+  el.lostText.append(b, document.createElement('br'), text);
+  el.lostBtn.hidden = !ack;
+  el.lost.hidden = false;
+}
+el.lostBtn.addEventListener('click', async () => { state.missing = []; el.lost.hidden = true; await saveSeen(); });
 
 async function runAnalysis(){
   if (state.busy) return;
@@ -843,8 +908,10 @@ async function runAnalysis(){
   if (cancelled){
     state.items = state.items.filter(i => { if (i.status === 'pending' || i.status === 'reading'){ i.tr.remove(); return false; } return true; });
   }
+  if (cancelled) state.tracked = false;
   setBusy(false);
   refreshNames();
+  await checkSeen();
   setMsg(cancelled ? '読み取りを中止しました。' : (toRename().length ? '内容を確認して「名前を変更」を押してください。' : '変更が必要なファイルはありません。'));
 }
 
@@ -902,7 +969,7 @@ function resetTable(text){
 
 el.clearBtn.addEventListener('click', () => {
   if (state.busy) return;
-  state.items = []; state.dirs = []; state.rootName = '';
+  state.items = []; state.dirs = []; state.rootName = ''; state.tracked = false; el.lost.hidden = true;
   resetTable(); setMsg(''); updateSummary();
 });
 
@@ -1148,6 +1215,7 @@ async function runDelete(){
       for (const n of names){ try { await d.handle.removeEntry(n); } catch(_){} }
     } catch(_){}
   }
+  await saveSeen();
   setBusy(false);
   updateSummary();
   let m = `${deleted}件をSDカードから削除しました。`;
@@ -1297,6 +1365,7 @@ async function runCopy(){
     tick(true);
   });
   if (state.cancel) stopped = stopped || 'cancel';
+  await saveSeen();
   setBusy(false);
   updateSummary();
   const sec = Math.max(1, Math.round((Date.now() - t0) / 1000));
@@ -1308,6 +1377,7 @@ async function runCopy(){
   if (stopped === 'cancel') m = '中止しました。' + m;
   if (stopped === 'full') m = 'コピー先の空き容量が足りないため中止しました。' + m;
   if (stopped === 'dest') m = 'コピー先のドライブが見つからないため中止しました。' + m;
+  if (!conflict && !failed && !stopped) m += ' 次に「4 SDから削除」を押してください。';
   setMsg(m, (conflict || failed || stopped) ? 'err' : 'ok');
 }
 
