@@ -122,7 +122,7 @@ td.sel input{width:16px;height:16px}
     <div class="row">
       <label class="opt"><input type="checkbox" id="useMtime"> 撮影日時がない写真はファイル更新日時を使う</label>
       <label class="opt"><input type="checkbox" id="byDate"> コピー先を日付ごとのフォルダに分ける</label>
-      <label class="opt"><input type="checkbox" id="fullVerify"> コピー後にファイル全体を照合する（遅い）</label>
+      <label class="opt"><input type="checkbox" id="fullVerify"> ファイル全体を照合する（遅い）</label>
       <button id="clearBtn" type="button" disabled>一覧をクリア</button>
       <button id="installBtn" type="button" hidden>アプリとしてインストール</button>
     </div>
@@ -1116,7 +1116,8 @@ el.deleteBtn.addEventListener('click', () => {
   const okCount = list.filter(verified).length;
   const rawCount = list.length - okCount;
   let t = `選択した${n}件をSDカードから削除します（ゴミ箱には入りません）。`;
-  if (okCount) t += ` うち${okCount}件はコピー済みで、削除前にコピー先と中身を照合します。`;
+  const toCheck = list.filter(i => verified(i) && !i.checked).length;
+  if (okCount) t += ` うち${okCount}件はHDにあります` + (toCheck ? `（${toCheck}件は削除前に全体を照合します）。` : '（照合済み）。');
   if (rawCount) t += ` ${rawCount}件はこのアプリでコピーしていないファイルです。削除すると元に戻せません。`;
   if (keep) t += ` HDで確認できていない${keep}件は残します。`;
   el.confirmText.textContent = t;
@@ -1320,11 +1321,13 @@ async function copyOne(it, dir, src, onBytes, full, others, done){
     try { existing = await (await d.getFileHandle(name)).getFile(); }
     catch (e){ if (!e || e.name !== 'NotFoundError') throw e; }
     if (!existing) continue;
-    // 先頭・中央・末尾を比べて同じ録画か確かめる（全体は削除時に照合する）
-    if (existing.size === src.size && await sampleSame(src, existing, 3)){
-      it.copyDir = d; it.copyName = name; it.checked = null;
-      const c = done.get(doneKey(src, name));
-      if (c && c.dstSize === existing.size && c.dstTime === existing.lastModified) it.checked = c;
+    // 照合済みで変わっていなければ3か所、初めてなら8か所を比べる。設定で全体照合を選んだときは、削除時に全体を比べる
+    const c = done.get(doneKey(src, name));
+    const known = !!c && c.dstSize === existing.size && c.dstTime === existing.lastModified && (!full || !!c.full);
+    if (existing.size === src.size && await sampleSame(src, existing, known || full ? 3 : SAMPLE_COUNT)){
+      it.copyDir = d; it.copyName = name;
+      it.checked = known ? c : full ? null : { srcSize: src.size, srcTime: src.lastModified, dstSize: existing.size, dstTime: existing.lastModified };
+      if (it.checked) done.set(doneKey(src, name), it.checked);
       return 'exists';
     }
     if (d === dir) taken = true;
@@ -1350,7 +1353,7 @@ async function copyOne(it, dir, src, onBytes, full, others, done){
     const ok = full ? await sameContent(src, out, n => onBytes('verify', n)) : await sampleSame(src, out);
     if (!ok) throw new Error('コピー後の照合で一致しません');
     it.copyDir = dir; it.copyName = name;
-    it.checked = { srcSize: src.size, srcTime: src.lastModified, dstSize: out.size, dstTime: out.lastModified };
+    it.checked = { srcSize: src.size, srcTime: src.lastModified, dstSize: out.size, dstTime: out.lastModified, full };
     done.set(doneKey(src, name), it.checked);
     return 'copied';
   } catch (e){
