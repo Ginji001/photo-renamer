@@ -29,7 +29,8 @@ main{max-width:1000px;margin:0 auto;padding:28px 16px 48px}
 h1{font-size:26px;margin:0 0 4px;letter-spacing:.02em}
 .privacy{color:var(--muted);font-size:13px;margin:0 0 18px}
 .steps{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
-@media (max-width:640px){.steps{grid-template-columns:repeat(2,1fr)}}
+.steps.mac{grid-template-columns:repeat(5,1fr)}
+@media (max-width:760px){.steps,.steps.mac{grid-template-columns:repeat(2,1fr)}}
 .steps li{display:flex}
 button.step{flex:1;display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:14px 16px;text-align:left;border-radius:12px;border-width:1.5px}
 .step .num{font-size:13px;font-weight:700;color:var(--muted);font-variant-numeric:tabular-nums}
@@ -98,11 +99,12 @@ td.sel input{width:16px;height:16px}
   <p class="privacy">ファイルは外部に送信されません</p>
   <div class="msg err" id="unsupported" hidden>このブラウザでは使えません。Google Chromeで開いてください。</div>
 
-  <ol class="steps">
+  <ol class="steps" id="steps">
     <li><button class="step" id="pickBtn" type="button"><span class="num">1</span><span class="lbl">フォルダを選ぶ</span><span class="sub">SDカード全体でOK</span></button></li>
     <li><button class="step" id="renameBtn" type="button" disabled><span class="num">2</span><span class="lbl">名前を変更</span><span class="sub" id="renameSub">撮影日時の名前に</span></button></li>
     <li><button class="step" id="copyBtn" type="button" disabled><span class="num">3</span><span class="lbl">HDにコピー</span><span class="sub" id="copySub">チェックしたファイル</span></button></li>
     <li><button class="step" id="deleteBtn" type="button" disabled><span class="num">4</span><span class="lbl">SDから削除</span><span class="sub" id="deleteSub">コピー済みは照合して削除</span></button></li>
+    <li id="initItem" hidden><button class="step" id="initBtn" type="button"><span class="num">5</span><span class="lbl">SDを初期化</span><span class="sub">まっさらにする</span></button></li>
   </ol>
   <p class="trash-note">録画を消すときは「4 SDから削除」で。Finderでゴミ箱に入れると、見えないままSDカードが満杯になります。</p>
   <div class="lost" id="lost" role="alert" hidden><div id="lostText"></div><button id="lostBtn" type="button">問題なし（フォーマット済み・別のカード）</button></div>
@@ -162,7 +164,7 @@ const $ = id => document.getElementById(id);
 const el = { pickBtn:$('pickBtn'), useMtime:$('useMtime'), summary:$('summary'), unsupported:$('unsupported'),
   progressBox:$('progressBox'), progress:$('progress'), msg:$('msg'), tbody:$('tbody'),
   cancelBtn:$('cancelBtn'), lastBtn:$('lastBtn'), installBtn:$('installBtn'), clearBtn:$('clearBtn'), renameBtn:$('renameBtn'), undoBtn:$('undoBtn'),
-  copyBtn:$('copyBtn'), checkAll:$('checkAll'), deleteBtn:$('deleteBtn'), after:$('after'), lost:$('lost'), lostText:$('lostText'), lostBtn:$('lostBtn'), byDate:$('byDate'), fullVerify:$('fullVerify'), confirmBox:$('confirmBox'), confirmText:$('confirmText'), yesBtn:$('yesBtn'), noBtn:$('noBtn') };
+  copyBtn:$('copyBtn'), checkAll:$('checkAll'), deleteBtn:$('deleteBtn'), initBtn:$('initBtn'), after:$('after'), lost:$('lost'), lostText:$('lostText'), lostBtn:$('lostBtn'), byDate:$('byDate'), fullVerify:$('fullVerify'), confirmBox:$('confirmBox'), confirmText:$('confirmText'), yesBtn:$('yesBtn'), noBtn:$('noBtn') };
 
 /* ドラッグ＆ドロップは使わない（誤ってドロップしてもページが切り替わらないように無効化） */
 ['dragover','drop'].forEach(t => window.addEventListener(t, e => { e.preventDefault(); if (t === 'drop') setMsg('ドラッグ＆ドロップには対応していません。「フォルダを選ぶ」を使ってください。'); }));
@@ -712,6 +714,7 @@ function updateSummary(){
   el.byDate.disabled = state.busy;
   el.fullVerify.disabled = state.busy;
   el.pickBtn.disabled = state.busy || !supported();
+  el.initBtn.disabled = state.busy;
   el.lastBtn.disabled = state.busy;
   el.useMtime.disabled = state.busy;
   // 次に押すボタンだけを強調する
@@ -872,14 +875,16 @@ async function checkSeen(){
   if (!state.tracked) return;
   try {
     const missing = [], known = new Set();
+    let before = 0, kept = 0;   // kept：前回の録画のうち、今もある件数
     for (const old of await loadSeen()){
       if (!(await covers(state.root, old.root))) continue;
       const now = new Map();   // 同じサイズ・時刻のファイルが複数あっても数が合うように数える
       for (const i of state.items) if (i.file){ const k = seenKey(i.file); now.set(k, (now.get(k) || 0) + 1); }
-      const lost = old.files.filter(f => { const n = now.get(f.k) || 0; if (n) now.set(f.k, n - 1); return !n && !known.has(f.k); });
+      before += old.files.length;
+      const lost = old.files.filter(f => { const n = now.get(f.k) || 0; if (n){ now.set(f.k, n - 1); kept++; } return !n && !known.has(f.k); });
       for (const f of lost){ missing.push(f); known.add(f.k); }
     }
-    state.missing = missing;
+    state.missing = before && (await takeInitAsked()) && !kept ? [] : missing;
   } catch(e){}
   const n = state.missing.length;
   if (n){
@@ -1127,6 +1132,23 @@ el.deleteBtn.addEventListener('click', () => {
   el.confirmBox.hidden = false;
 });
 
+/* ---------------- SDカードの初期化（Macの「SDカード初期化.app」を呼び出す） ----------------
+   ブラウザからはフォーマットできないため、mac/sd-init のアプリに任せる。対象の確認・HDとの照合・最終確認はすべてそちらで行う */
+if (/Mac/.test(navigator.platform) && !navigator.maxTouchPoints){ $('initItem').hidden = false; $('steps').classList.add('mac'); }
+el.initBtn.addEventListener('click', async () => {
+  if (state.busy) return;
+  setMsg('Macに「SDカード初期化」の画面が出ます。初期化するかどうかは、そこで確認してから決められます。');
+  location.href = 'photo-renamer-sdinit://start';
+  try { const db = await idb(); db.transaction('kv', 'readwrite').objectStore('kv').put(true, 'initAsked'); } catch(e){}
+});
+// 初期化ボタンを押した後に前回の録画が1件も無ければ、初期化で消えたものとして警告しない
+async function takeInitAsked(){
+  try {
+    const db = await idb();
+    return await new Promise(res => { const s = db.transaction('kv', 'readwrite').objectStore('kv'); const q = s.get('initAsked'); q.onsuccess = () => { s.delete('initAsked'); res(!!q.result); }; q.onerror = () => res(false); });
+  } catch(e){ return false; }
+}
+
 async function sameContent(a, b, onBytes){
   if (a.size !== b.size) return false;
   const CH = 16 * 1024 * 1024;
@@ -1258,9 +1280,9 @@ async function runDelete(){
   const remain = state.items.filter(i => !i.deleted && i.status !== 'junk').length;
   el.after.textContent = '';
   const lines = [
-    remain ? `SDカードに${remain}件残っています。` : 'このフォルダの録画はすべて消えました。カメラでのフォーマットは必須ではありません。',
-    '次に：Finderで⏏（取り出し）してから抜いてください。',
-    state.hasTrash ? 'SDカードの空きが戻らないときは、前にFinderのゴミ箱へ入れた録画がカードに残っています（アプリからは消せません）。' : ''
+    remain ? `SDカードに${remain}件残っています。` : 'このフォルダの録画はすべて消えました。',
+    '次に：Finderで⏏（取り出し）してから抜いてください。まっさらにしたいときは「5 SDを初期化」を押してください。',
+    state.hasTrash ? 'SDカードの空きが戻らないときは、前にFinderのゴミ箱へ入れた録画がカードに残っています。Finderのゴミ箱を確認してください。' : ''
   ].filter(Boolean);
   for (const l of lines){ const d = document.createElement('div'); d.textContent = l; el.after.appendChild(d); }
   el.after.hidden = deleted === 0;
