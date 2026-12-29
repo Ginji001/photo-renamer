@@ -753,6 +753,8 @@ async function scanDir(dirHandle, path, depth, out, parent){
       if (out.files.length >= MAX_FILES){ out.truncated = true; continue; }
       out.files.push({ dir, handle: h, name });
       if (out.files.length % 200 === 0){ setMsg(`ファイルを探しています… ${out.files.length}件`); await sleep(0); }
+    } else if (depth === 0 && name === '.Trashes'){
+      out.hasTrash = true;   // Finderのゴミ箱。macOSが保護していて、中は読むことも消すこともできない
     } else if (h.kind === 'directory' && depth < MAX_DEPTH && !name.startsWith('.') && !SKIP_DIRS.test(name)){
       subs.push([name, h]);
     }
@@ -798,7 +800,7 @@ async function openRoot(root){
   const out = { dirs: [], files: [], truncated: false };
   try { await scanDir(root, '', 0, out); }
   catch (e){ setBusy(false); resetTable(); setMsg('フォルダを読み込めませんでした：' + (e.message || e.name), 'err'); return; }
-  state.dirs = out.dirs;
+  state.dirs = out.dirs; state.hasTrash = !!out.hasTrash;
   const coll = new Intl.Collator('ja', { numeric: true });
   out.files.sort((a, b) => coll.compare(a.dir.path, b.dir.path) || coll.compare(a.name, b.name));
   const frag = document.createDocumentFragment();
@@ -1256,8 +1258,9 @@ async function runDelete(){
   const remain = state.items.filter(i => !i.deleted && i.status !== 'junk').length;
   el.after.textContent = '';
   const lines = [
-    '次に：Finderで⏏（取り出し）してから抜き、カメラでフォーマットしてください。',
-    remain ? `SDカードに${remain}件残っています（フォーマットで消えます）。` : ''
+    remain ? `SDカードに${remain}件残っています。` : 'このフォルダの録画はすべて消えました。カメラでのフォーマットは必須ではありません。',
+    '次に：Finderで⏏（取り出し）してから抜いてください。',
+    state.hasTrash ? 'SDカードの空きが戻らないときは、前にFinderのゴミ箱へ入れた録画がカードに残っています（アプリからは消せません）。' : ''
   ].filter(Boolean);
   for (const l of lines){ const d = document.createElement('div'); d.textContent = l; el.after.appendChild(d); }
   el.after.hidden = deleted === 0;
